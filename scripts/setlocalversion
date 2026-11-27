@@ -1,4 +1,6 @@
 #!/bin/sh
+echo "${KERNELVERSION}-EriPrjkt-Xms"
+exit 0
 # SPDX-License-Identifier: GPL-2.0
 #
 # This scripts adds local version information from the version
@@ -34,11 +36,11 @@ try_tag() {
 	tag="$1"
 
 	# Is $tag an annotated tag?
-	[ "$(git cat-file -t "$tag" 2> /dev/null)" = tag ] || return 1
+	[ "$(git cat-file -t "$tag" 2>/dev/null)" = tag ] || return 1
 
 	# Is it an ancestor of HEAD, and if so, how many commits are in $tag..HEAD?
 	# shellcheck disable=SC2046 # word splitting is the point here
-	set -- $(git rev-list --count --left-right "$tag"...HEAD 2> /dev/null)
+	set -- $(git rev-list --count --left-right "$tag"...HEAD 2>/dev/null)
 
 	# $1 is 0 if and only if $tag is an ancestor of HEAD. Use
 	# string comparison, because $1 is empty if the 'git rev-list'
@@ -51,19 +53,19 @@ try_tag() {
 	return 0
 }
 
-scm_version()
-{
+scm_version() {
 	local short=false
 	local no_dirty=false
 	local tag
 
-	while [ $# -gt 0 ];
-	do
+	while [ $# -gt 0 ]; do
 		case "$1" in
 		--short)
-			short=true;;
+			short=true
+			;;
 		--no-dirty)
-			no_dirty=true;;
+			no_dirty=true
+			;;
 		esac
 		shift
 	done
@@ -88,7 +90,7 @@ scm_version()
 	# If a localversion* file exists, and the corresponding
 	# annotated tag exists and is an ancestor of HEAD, use
 	# it. This is the case in linux-next.
-	if [ -n "${file_localversion#-}" ] ; then
+	if [ -n "${file_localversion#-}" ]; then
 		try_tag "${file_localversion#-}"
 	fi
 
@@ -143,14 +145,13 @@ scm_version()
 	# See git-update-index(1), git-diff-index(1), and git-status(1).
 	if {
 		git --no-optional-locks status -uno --porcelain 2>/dev/null ||
-		git diff-index --name-only HEAD
+			git diff-index --name-only HEAD
 	} | read dummy; then
 		printf '%s' -dirty
 	fi
 }
 
-collect_files()
-{
+collect_files() {
 	local file res=
 
 	for file; do
