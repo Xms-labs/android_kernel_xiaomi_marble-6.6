@@ -5263,7 +5263,8 @@ bool isolate_folio(struct lruvec *lruvec, struct folio *folio, struct scan_contr
 EXPORT_SYMBOL_GPL(isolate_folio);
 
 static int scan_folios(struct lruvec *lruvec, struct scan_control *sc,
-		       int type, int tier, struct list_head *list)
+		       int type, int tier, struct list_head *list,
+		       int *nr_isolated)
 {
 	int i;
 	int gen;
@@ -5339,6 +5340,7 @@ static int scan_folios(struct lruvec *lruvec, struct scan_control *sc,
 				type ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON);
 	if (type == LRU_GEN_FILE)
 		sc->nr.file_taken += isolated;
+	*nr_isolated += isolated;
 	/*
 	 * There might not be eligible folios due to reclaim_idx. Check the
 	 * remaining to prevent livelock if it's not making progress.
@@ -5401,7 +5403,8 @@ static int get_type_to_scan(struct lruvec *lruvec, struct scan_control *sc,
 }
 
 static int isolate_folios(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
-			  int *type_scanned, struct list_head *list)
+			  int *type_scanned, struct list_head *list,
+			  int *nr_isolated)
 {
 	int i;
 	int type;
@@ -5409,6 +5412,8 @@ static int isolate_folios(struct lruvec *lruvec, struct scan_control *sc, int sw
 	int tier = -1;
 	int type_to_scan = ANON_AND_FILE;
 	DEFINE_MIN_SEQ(lruvec);
+
+	*nr_isolated = 0;
 
 	/*
 	 * Try to make the obvious choice first. When anon and file are both
@@ -5439,7 +5444,7 @@ static int isolate_folios(struct lruvec *lruvec, struct scan_control *sc, int sw
 		if (tier < 0)
 			tier = get_tier_idx(lruvec, type);
 
-		scanned = scan_folios(lruvec, sc, type, tier, list);
+		scanned = scan_folios(lruvec, sc, type, tier, list, nr_isolated);
 		if (scanned)
 			break;
 
@@ -5482,6 +5487,7 @@ static int evict_folios(struct lruvec *lruvec, struct scan_control *sc, int swap
 	int type;
 	int scanned;
 	int reclaimed;
+	int nr_isolated = 0;
 	LIST_HEAD(list);
 	LIST_HEAD(clean);
 	struct folio *folio;
@@ -5495,7 +5501,11 @@ static int evict_folios(struct lruvec *lruvec, struct scan_control *sc, int swap
 
 	spin_lock_irq(&lruvec->lru_lock);
 
-	scanned = isolate_folios(lruvec, sc, swappiness, &type, &list);
+	scanned = isolate_folios(lruvec, sc, swappiness, &type, &list,
+				 &nr_isolated);
+	if (nr_isolated)
+		__mod_node_page_state(pgdat, NR_ISOLATED_ANON + type,
+				      nr_isolated);
 
 	scanned += try_to_inc_min_seq(lruvec, swappiness);
 
@@ -5581,6 +5591,9 @@ retry:
 		skip_retry = true;
 		goto retry;
 	}
+
+	if (nr_isolated)
+		mod_node_page_state(pgdat, NR_ISOLATED_ANON + type, -nr_isolated);
 
 	return scanned;
 }
