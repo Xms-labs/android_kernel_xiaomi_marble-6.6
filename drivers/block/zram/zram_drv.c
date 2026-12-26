@@ -1974,19 +1974,123 @@ static void zram_bio_write(struct zram *zram, struct bio *bio)
 /*
  * Handler function for all zram I/O requests.
  */
+#define ZRAM_KCOMPRESSD_MAX_PENDING	256
+
+static void zram_kcompressd_flush(struct zram *zram)
+{
+	if (likely(!atomic_read(&zram->kc_pending)))
+		return;
+	wake_up(&zram->kc_wq);
+	wait_event(zram->kc_flush_wq, atomic_read(&zram->kc_pending) == 0);
+}
+
+static int zram_kcompressd_fn(void *data)
+{
+	struct zram *zram = data;
+
+	/* Allow emergency memory reserve access during swap-out under pressure */
+	current->flags |= PF_MEMALLOC;
+
+	while (!kthread_should_stop()) {
+		struct bio *bio;
+		unsigned long flags;
+
+		wait_event(zram->kc_wq,
+				    kthread_should_stop() ||
+				    atomic_read(&zram->kc_pending) > 0);
+
+		for (;;) {
+			spin_lock_irqsave(&zram->kc_lock, flags);
+			bio = bio_list_pop(&zram->kc_list);
+			spin_unlock_irqrestore(&zram->kc_lock, flags);
+
+			if (!bio)
+				break;
+
+			zram_bio_write(zram, bio);
+
+			if (atomic_dec_and_test(&zram->kc_pending))
+				wake_up_all(&zram->kc_flush_wq);
+		}
+	}
+
+	/* Drain any remaining bios before exiting */
+	for (;;) {
+		struct bio *bio;
+		unsigned long flags;
+
+		spin_lock_irqsave(&zram->kc_lock, flags);
+		bio = bio_list_pop(&zram->kc_list);
+		spin_unlock_irqrestore(&zram->kc_lock, flags);
+
+		if (!bio)
+			break;
+
+		zram_bio_write(zram, bio);
+		if (atomic_dec_and_test(&zram->kc_pending))
+			wake_up_all(&zram->kc_flush_wq);
+	}
+
+	return 0;
+}
+
+static ssize_t kcompressd_enabled_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+
+	return sysfs_emit(buf, "%d\n", zram->kcompressd_enabled ? 1 : 0);
+}
+
+static ssize_t kcompressd_enabled_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	bool val;
+	int ret;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+
+	zram->kcompressd_enabled = val;
+	if (!val)
+		zram_kcompressd_flush(zram);
+	return len;
+}
+
+static DEVICE_ATTR_RW(kcompressd_enabled);
+
 static void zram_submit_bio(struct bio *bio)
 {
 	struct zram *zram = bio->bi_bdev->bd_disk->private_data;
 
 	switch (bio_op(bio)) {
 	case REQ_OP_READ:
+		zram_kcompressd_flush(zram);
 		zram_bio_read(zram, bio);
 		break;
 	case REQ_OP_WRITE:
+		if (READ_ONCE(zram->kcompressd_enabled) &&
+		    zram->kcompressd &&
+		    (bio->bi_opf & REQ_SWAP) &&
+		    !(bio->bi_opf & REQ_SYNC) &&
+		    atomic_read(&zram->kc_pending) < ZRAM_KCOMPRESSD_MAX_PENDING) {
+			unsigned long flags;
+
+			atomic_inc(&zram->kc_pending);
+			spin_lock_irqsave(&zram->kc_lock, flags);
+			bio_list_add(&zram->kc_list, bio);
+			spin_unlock_irqrestore(&zram->kc_lock, flags);
+			wake_up(&zram->kc_wq);
+			break;
+		}
 		zram_bio_write(zram, bio);
 		break;
 	case REQ_OP_DISCARD:
 	case REQ_OP_WRITE_ZEROES:
+		zram_kcompressd_flush(zram);
 		zram_bio_discard(zram, bio);
 		break;
 	default:
@@ -2189,6 +2293,7 @@ static DEVICE_ATTR_WO(recompress);
 #endif
 
 static struct attribute *zram_disk_attrs[] = {
+	&dev_attr_kcompressd_enabled.attr,
 	&dev_attr_disksize.attr,
 	&dev_attr_initstate.attr,
 	&dev_attr_reset.attr,
@@ -2238,6 +2343,12 @@ static int zram_add(void)
 	device_id = ret;
 
 	init_rwsem(&zram->init_lock);
+	spin_lock_init(&zram->kc_lock);
+	bio_list_init(&zram->kc_list);
+	init_waitqueue_head(&zram->kc_wq);
+	init_waitqueue_head(&zram->kc_flush_wq);
+	atomic_set(&zram->kc_pending, 0);
+	zram->kcompressd_enabled = true;
 #ifdef CONFIG_ZRAM_WRITEBACK
 	spin_lock_init(&zram->wb_limit_lock);
 #endif
@@ -2295,6 +2406,14 @@ static int zram_add(void)
 	if (ret)
 		goto out_cleanup_disk;
 
+	zram->kcompressd = kthread_run(zram_kcompressd_fn, zram,
+				       "kcompressd%d", device_id);
+	if (IS_ERR(zram->kcompressd)) {
+		pr_warn("Failed to start kcompressd%d: %ld, using sync writes\n",
+			device_id, PTR_ERR(zram->kcompressd));
+		zram->kcompressd = NULL;
+	}
+
 	zram_debugfs_register(zram);
 	pr_info("Added device: %s\n", zram->disk->disk_name);
 	return device_id;
@@ -2334,7 +2453,14 @@ static int zram_remove(struct zram *zram)
 	} else {
 		/* Make sure all the pending I/O are finished */
 		sync_blockdev(zram->disk->part0);
+		zram_kcompressd_flush(zram);
 		zram_reset_device(zram);
+	}
+
+	if (zram->kcompressd) {
+		zram_kcompressd_flush(zram);
+		kthread_stop(zram->kcompressd);
+		zram->kcompressd = NULL;
 	}
 
 	pr_info("Removed device: %s\n", zram->disk->disk_name);

@@ -18,6 +18,10 @@
 #include <linux/rwsem.h>
 #include <linux/zsmalloc.h>
 #include <linux/crypto.h>
+#include <linux/bio.h>
+#include <linux/kthread.h>
+#include <linux/wait.h>
+#include <linux/spinlock.h>
 
 #include "zcomp.h"
 
@@ -139,5 +143,13 @@ struct zram {
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
 	struct dentry *debugfs_dir;
 #endif
+	/* Off-thread swap-out compression worker (kcompressd) */
+	struct task_struct *kcompressd;
+	spinlock_t kc_lock;
+	struct bio_list kc_list;
+	wait_queue_head_t kc_wq;
+	wait_queue_head_t kc_flush_wq;
+	atomic_t kc_pending;
+	bool kcompressd_enabled;
 };
 #endif
