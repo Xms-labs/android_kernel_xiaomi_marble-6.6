@@ -745,9 +745,14 @@ static s64 entity_lag(u64 avruntime, struct sched_entity *se)
 
 static void update_entity_lag(struct cfs_rq *cfs_rq, struct sched_entity *se)
 {
+	s64 vlag, limit;
+
 	SCHED_WARN_ON(!se->on_rq);
 
-	se->vlag = entity_lag(avg_vruntime(cfs_rq), se);
+	vlag = entity_lag(avg_vruntime(cfs_rq), se);
+	limit = calc_delta_fair(max_t(u64, 2 * se->slice, TICK_NSEC), se);
+
+	se->vlag = clamp(vlag, -limit, limit);
 }
 
 /*
@@ -5283,14 +5288,19 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 		 *
 		 *   vl_i = (W + w_i)*vl'_i / W
 		 */
+		s64 limit = max_t(u64, 2 * vslice, TICK_NSEC);
+
+		lag = clamp(lag, -limit, limit);
+
 		load = cfs_rq->avg_load;
 		if (curr && curr->on_rq)
 			load += scale_load_down(curr->load.weight);
 
-		lag *= load + scale_load_down(se->load.weight);
 		if (WARN_ON_ONCE(!load))
 			load = 1;
-		lag = div_s64(lag, load);
+		lag = div_s64(lag * (s64)(load + scale_load_down(se->load.weight)),
+			      (s64)load);
+		lag = clamp(lag, -limit, limit);
 	}
 
 	se->vruntime = vruntime - lag;
