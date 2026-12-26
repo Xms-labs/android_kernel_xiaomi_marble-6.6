@@ -5452,6 +5452,31 @@ static int isolate_folios(struct lruvec *lruvec, struct scan_control *sc, int sw
 	return scanned;
 }
 
+/*
+ * Keep the ordering in sync with lru_gen_add_folio().
+ */
+static unsigned long lru_gen_folio_seq(struct lruvec *lruvec,
+				      struct folio *folio, bool reclaiming)
+{
+	struct lru_gen_folio *lrugen = &lruvec->lrugen;
+	int type = folio_is_file_lru(folio);
+	unsigned long max_seq = READ_ONCE(lrugen->max_seq);
+	unsigned long min_seq = READ_ONCE(lrugen->min_seq[type]);
+
+	if (folio_test_active(folio))
+		return max_seq;
+
+	if ((type == LRU_GEN_ANON && !folio_test_swapcache(folio)) ||
+	    (folio_test_reclaim(folio) &&
+	     (folio_test_dirty(folio) || folio_test_writeback(folio))))
+		return max_seq - 1;
+
+	if (reclaiming || min_seq + MIN_NR_GENS >= max_seq)
+		return min_seq;
+
+	return min_seq + 1;
+}
+
 static int evict_folios(struct lruvec *lruvec, struct scan_control *sc, int swappiness)
 {
 	int type;
@@ -5490,6 +5515,7 @@ retry:
 			type ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON);
 
 	list_for_each_entry_safe_reverse(folio, next, &list, lru) {
+		DEFINE_MIN_SEQ(lruvec);
 		bool bypass = false;
 
 		trace_android_vh_evict_folios_bypass(folio, &bypass);
@@ -5511,9 +5537,17 @@ retry:
 		if (skip_retry || folio_test_active(folio) || folio_test_referenced(folio) ||
 		    folio_mapped(folio) || folio_test_locked(folio) ||
 		    folio_test_dirty(folio) || folio_test_writeback(folio)) {
-			/* don't add rejected folios to the oldest generation */
-			set_mask_bits(&folio->flags, LRU_REFS_MASK | LRU_REFS_FLAGS,
-				      BIT(PG_active));
+			/*
+			 * See the comments on LRU_REFS_FLAGS.
+			 *
+			 * The rejected folios are never added to the oldest
+			 * generation, so this effectively promotes them by at
+			 * least one generation.
+			 */
+			folio_clear_lru_refs(folio);
+			if (lru_gen_folio_seq(lruvec, folio, false) ==
+			    min_seq[type])
+				folio_set_active(folio);
 			continue;
 		}
 
