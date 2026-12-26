@@ -5373,7 +5373,9 @@ static int get_type_to_scan(struct lruvec *lruvec, struct scan_control *sc,
 	struct ctrl_pos sp, pv;
 	int gain[ANON_AND_FILE] = { swappiness, MAX_SWAPPINESS - swappiness };
 
-	if (swappiness == MAX_SWAPPINESS)
+	if (swappiness == MIN_SWAPPINESS + 1)
+		gain[LRU_GEN_ANON] = sc->priority <= DEF_PRIORITY / 2 ? 1 : 0;
+	else if (swappiness == MAX_SWAPPINESS)
 		gain[LRU_GEN_FILE] = sc->priority < DEF_PRIORITY / 2 ? 1 : 0;
 
 	/*
@@ -5427,6 +5429,10 @@ static int isolate_folios(struct lruvec *lruvec, struct scan_control *sc, int sw
 	} else {
 		type = get_type_to_scan(lruvec, sc, swappiness, &tier);
 	}
+
+	if (swappiness == MIN_SWAPPINESS + 1 &&
+	    sc->priority > DEF_PRIORITY / 2)
+		type_to_scan = 1;
 
 	trace_android_vh_isolate_folio_type(swappiness, &type, &tier, &type_to_scan);
 	for (i = !swappiness; i < type_to_scan; i++) {
