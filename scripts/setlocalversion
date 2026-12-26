@@ -1,5 +1,5 @@
 #!/bin/sh
-echo "${KERNELVERSION}-Chandelier-prjkt"
+echo "${KERNELVERSION}-EriPrjkt-Xms"
 exit 0
 # SPDX-License-Identifier: GPL-2.0
 #
