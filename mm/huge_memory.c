@@ -674,11 +674,11 @@ static int __init hugepage_init_sysfs(struct kobject **hugepage_kobj)
 	 */
 	if (!anon_orders_configured) {
 		huge_anon_orders_inherit = BIT(PMD_ORDER);
-		/* Mobile tuning for marble: opt-in mTHP (16K/32K/64K) via madvise
+		/* Mobile tuning for marble: opt-in mTHP (16K/32K/64K/128K) via madvise
 		 * while keeping PMD (2M) inheriting the global setting.
 		 */
 		huge_anon_orders_madvise =
-			(BIT(2) | BIT(3) | BIT(4)) & THP_ORDERS_ALL_ANON;
+			(BIT(2) | BIT(3) | BIT(4) | BIT(5)) & THP_ORDERS_ALL_ANON;
 	}
 
 	*hugepage_kobj = kobject_create_and_add("transparent_hugepage", mm_kobj);
