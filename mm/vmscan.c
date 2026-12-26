@@ -5366,11 +5366,15 @@ static int get_tier_idx(struct lruvec *lruvec, int type)
 	return tier - 1;
 }
 
-static int get_type_to_scan(struct lruvec *lruvec, int swappiness, int *tier_idx)
+static int get_type_to_scan(struct lruvec *lruvec, struct scan_control *sc,
+			    int swappiness, int *tier_idx)
 {
 	int type, tier;
 	struct ctrl_pos sp, pv;
 	int gain[ANON_AND_FILE] = { swappiness, MAX_SWAPPINESS - swappiness };
+
+	if (swappiness == MAX_SWAPPINESS)
+		gain[LRU_GEN_FILE] = sc->priority < DEF_PRIORITY / 2 ? 1 : 0;
 
 	/*
 	 * Compare the first tier of anon with that of file to determine which
@@ -5415,10 +5419,14 @@ static int isolate_folios(struct lruvec *lruvec, struct scan_control *sc, int sw
 		type = LRU_GEN_ANON;
 	else if (swappiness == 1)
 		type = LRU_GEN_FILE;
-	else if (swappiness == MAX_SWAPPINESS)
-		type = LRU_GEN_ANON;
-	else
-		type = get_type_to_scan(lruvec, swappiness, &tier);
+	else if (swappiness == MAX_SWAPPINESS) {
+		if (sc->priority < DEF_PRIORITY / 2)
+			type = get_type_to_scan(lruvec, sc, swappiness, &tier);
+		else
+			type = LRU_GEN_ANON;
+	} else {
+		type = get_type_to_scan(lruvec, sc, swappiness, &tier);
+	}
 
 	trace_android_vh_isolate_folio_type(swappiness, &type, &tier, &type_to_scan);
 	for (i = !swappiness; i < type_to_scan; i++) {
