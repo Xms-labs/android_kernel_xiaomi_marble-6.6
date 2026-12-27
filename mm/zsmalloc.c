@@ -1989,12 +1989,31 @@ static unsigned long zs_can_compact(struct size_class *class)
 	return obj_wasted * class->pages_per_zspage;
 }
 
+static inline unsigned long zs_can_compact_lockless(struct size_class *class)
+{
+	unsigned long obj_allocated = READ_ONCE(class->stats.objs[ZS_OBJS_ALLOCATED]);
+	unsigned long obj_used = READ_ONCE(class->stats.objs[ZS_OBJS_INUSE]);
+	unsigned long obj_wasted;
+
+	if (obj_allocated <= obj_used)
+		return 0;
+
+	obj_wasted = obj_allocated - obj_used;
+	obj_wasted /= class->objs_per_zspage;
+
+	return obj_wasted * class->pages_per_zspage;
+}
+
 static unsigned long __zs_compact(struct zs_pool *pool,
 				  struct size_class *class)
 {
 	struct zspage *src_zspage = NULL;
 	struct zspage *dst_zspage = NULL;
 	unsigned long pages_freed = 0;
+
+	/* Optimistic lockless pre-check to avoid pool->lock contention. */
+	if (!zs_can_compact_lockless(class))
+		return 0;
 
 	/*
 	 * protect the race between zpage migration and zs_free
