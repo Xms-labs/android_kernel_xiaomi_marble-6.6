@@ -1144,8 +1144,15 @@ void __init swap_setup(void)
 {
 	unsigned long megs = totalram_pages() >> (20 - PAGE_SHIFT);
 
-	/* Use a smaller cluster for small-memory machines */
-	if (megs < 16)
+	/*
+	 * On zRAM-backed mobile devices, multi-page swap-in readahead wastes
+	 * CPU decompressing neighboring pages for shared anonymous and shmem
+	 * faults. Default page_cluster to 0 when CONFIG_ZRAM is enabled;
+	 * userspace can still override /proc/sys/vm/page-cluster at runtime.
+	 */
+	if (IS_ENABLED(CONFIG_ZRAM))
+		page_cluster = 0;
+	else if (megs < 16)
 		page_cluster = 2;
 	else
 		page_cluster = 3;
