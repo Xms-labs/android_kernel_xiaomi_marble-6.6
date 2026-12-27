@@ -144,9 +144,22 @@ struct zram {
 	struct dentry *debugfs_dir;
 #endif
 	/* Off-thread swap-out compression worker (kcompressd) */
+#define ZRAM_KCOMPRESSD_MAX_PENDING	256
 	struct task_struct *kcompressd;
 	spinlock_t kc_lock;
-	struct bio_list kc_list;
+	struct zram_kc_entry {
+		struct bio *bio;
+		u32 start_idx;
+		u32 end_idx;
+		u64 skip_mask;
+		bool skip_all;
+	} kc_ring[ZRAM_KCOMPRESSD_MAX_PENDING];
+	u32 kc_head;
+	u32 kc_tail;
+	u32 kc_count;
+	bool kc_active;
+	u32 kc_active_start;
+	u32 kc_active_end;
 	wait_queue_head_t kc_wq;
 	wait_queue_head_t kc_flush_wq;
 	atomic_t kc_pending;

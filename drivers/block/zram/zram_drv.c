@@ -1974,7 +1974,48 @@ static void zram_bio_write(struct zram *zram, struct bio *bio)
 /*
  * Handler function for all zram I/O requests.
  */
-#define ZRAM_KCOMPRESSD_MAX_PENDING	256
+static inline void zram_bio_page_range(struct bio *bio, u32 *start, u32 *end)
+{
+	*start = bio->bi_iter.bi_sector >> SECTORS_PER_PAGE_SHIFT;
+	*end = (bio_end_sector(bio) + SECTORS_PER_PAGE - 1) >> SECTORS_PER_PAGE_SHIFT;
+}
+
+static void zram_bio_write_masked(struct zram *zram, struct bio *bio,
+				  u32 start_idx, u64 skip_mask)
+{
+	unsigned long start_time = bio_start_io_acct(bio);
+	struct bvec_iter iter = bio->bi_iter;
+
+	do {
+		u32 index = iter.bi_sector >> SECTORS_PER_PAGE_SHIFT;
+		u32 offset = (iter.bi_sector & (SECTORS_PER_PAGE - 1)) <<
+				SECTOR_SHIFT;
+		struct bio_vec bv = bio_iter_iovec(bio, iter);
+		u32 rel = index - start_idx;
+
+		bv.bv_len = min_t(u32, bv.bv_len, PAGE_SIZE - offset);
+
+		if (rel < 64 && (skip_mask & BIT_ULL(rel))) {
+			bio_advance_iter_single(bio, &iter, bv.bv_len);
+			continue;
+		}
+
+		if (zram_bvec_write(zram, &bv, index, offset, bio) < 0) {
+			atomic64_inc(&zram->stats.failed_writes);
+			bio->bi_status = BLK_STS_IOERR;
+			break;
+		}
+
+		zram_slot_lock(zram, index);
+		zram_accessed(zram, index);
+		zram_slot_unlock(zram, index);
+
+		bio_advance_iter_single(bio, &iter, bv.bv_len);
+	} while (iter.bi_size);
+
+	bio_end_io_acct(bio, start_time);
+	bio_endio(bio);
+}
 
 static void zram_kcompressd_flush(struct zram *zram)
 {
@@ -1984,52 +2025,129 @@ static void zram_kcompressd_flush(struct zram *zram)
 	wait_event(zram->kc_flush_wq, atomic_read(&zram->kc_pending) == 0);
 }
 
+static bool zram_kcompressd_range_busy(struct zram *zram, u32 start, u32 end)
+{
+	unsigned long flags;
+	bool busy = false;
+	u32 i;
+
+	if (likely(!atomic_read(&zram->kc_pending)))
+		return false;
+
+	spin_lock_irqsave(&zram->kc_lock, flags);
+	if (zram->kc_active && start < zram->kc_active_end &&
+	    end > zram->kc_active_start) {
+		busy = true;
+	} else {
+		for (i = 0; i < zram->kc_count; i++) {
+			u32 pos = (zram->kc_head + i) &
+				  (ZRAM_KCOMPRESSD_MAX_PENDING - 1);
+			struct zram_kc_entry *e = &zram->kc_ring[pos];
+
+			if (!e->skip_all && start < e->end_idx &&
+			    end > e->start_idx) {
+				busy = true;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&zram->kc_lock, flags);
+
+	return busy;
+}
+
+static void zram_kcompressd_flush_range(struct zram *zram, u32 start, u32 end)
+{
+	if (unlikely(zram_kcompressd_range_busy(zram, start, end)))
+		zram_kcompressd_flush(zram);
+}
+
+static void zram_kcompressd_invalidate_slot(struct zram *zram,
+					    unsigned long index)
+{
+	unsigned long flags;
+	u32 i;
+
+	if (likely(!atomic_read(&zram->kc_pending)))
+		return;
+
+	spin_lock_irqsave(&zram->kc_lock, flags);
+	for (i = 0; i < zram->kc_count; i++) {
+		u32 pos = (zram->kc_head + i) & (ZRAM_KCOMPRESSD_MAX_PENDING - 1);
+		struct zram_kc_entry *e = &zram->kc_ring[pos];
+
+		if (index < e->start_idx || index >= e->end_idx)
+			continue;
+		if (e->end_idx - e->start_idx == 1)
+			e->skip_all = true;
+		else if (index - e->start_idx < 64)
+			e->skip_mask |= BIT_ULL(index - e->start_idx);
+	}
+	spin_unlock_irqrestore(&zram->kc_lock, flags);
+}
+
+static void zram_kcompressd_drain_one(struct zram *zram,
+				      const struct zram_kc_entry *e)
+{
+	unsigned long flags;
+
+	if (e->skip_all)
+		bio_endio(e->bio);
+	else if (e->skip_mask)
+		zram_bio_write_masked(zram, e->bio, e->start_idx, e->skip_mask);
+	else
+		zram_bio_write(zram, e->bio);
+
+	spin_lock_irqsave(&zram->kc_lock, flags);
+	zram->kc_active = false;
+	spin_unlock_irqrestore(&zram->kc_lock, flags);
+
+	if (atomic_dec_and_test(&zram->kc_pending))
+		wake_up_all(&zram->kc_flush_wq);
+}
+
+static bool zram_kcompressd_pop(struct zram *zram, struct zram_kc_entry *out)
+{
+	unsigned long flags;
+	bool ok = false;
+
+	spin_lock_irqsave(&zram->kc_lock, flags);
+	if (zram->kc_count > 0) {
+		*out = zram->kc_ring[zram->kc_head];
+		zram->kc_ring[zram->kc_head].bio = NULL;
+		zram->kc_head = (zram->kc_head + 1) &
+				(ZRAM_KCOMPRESSD_MAX_PENDING - 1);
+		zram->kc_count--;
+		zram->kc_active = true;
+		zram->kc_active_start = out->start_idx;
+		zram->kc_active_end = out->end_idx;
+		ok = true;
+	}
+	spin_unlock_irqrestore(&zram->kc_lock, flags);
+
+	return ok;
+}
+
 static int zram_kcompressd_fn(void *data)
 {
 	struct zram *zram = data;
+	struct zram_kc_entry e;
 
 	/* Allow emergency memory reserve access during swap-out under pressure */
 	current->flags |= PF_MEMALLOC;
 
 	while (!kthread_should_stop()) {
-		struct bio *bio;
-		unsigned long flags;
-
 		wait_event(zram->kc_wq,
-				    kthread_should_stop() ||
-				    atomic_read(&zram->kc_pending) > 0);
+			   kthread_should_stop() ||
+			   atomic_read(&zram->kc_pending) > 0);
 
-		for (;;) {
-			spin_lock_irqsave(&zram->kc_lock, flags);
-			bio = bio_list_pop(&zram->kc_list);
-			spin_unlock_irqrestore(&zram->kc_lock, flags);
-
-			if (!bio)
-				break;
-
-			zram_bio_write(zram, bio);
-
-			if (atomic_dec_and_test(&zram->kc_pending))
-				wake_up_all(&zram->kc_flush_wq);
-		}
+		while (zram_kcompressd_pop(zram, &e))
+			zram_kcompressd_drain_one(zram, &e);
 	}
 
 	/* Drain any remaining bios before exiting */
-	for (;;) {
-		struct bio *bio;
-		unsigned long flags;
-
-		spin_lock_irqsave(&zram->kc_lock, flags);
-		bio = bio_list_pop(&zram->kc_list);
-		spin_unlock_irqrestore(&zram->kc_lock, flags);
-
-		if (!bio)
-			break;
-
-		zram_bio_write(zram, bio);
-		if (atomic_dec_and_test(&zram->kc_pending))
-			wake_up_all(&zram->kc_flush_wq);
-	}
+	while (zram_kcompressd_pop(zram, &e))
+		zram_kcompressd_drain_one(zram, &e);
 
 	return 0;
 }
@@ -2039,7 +2157,7 @@ static ssize_t kcompressd_enabled_show(struct device *dev,
 {
 	struct zram *zram = dev_to_zram(dev);
 
-	return sysfs_emit(buf, "%d\n", zram->kcompressd_enabled ? 1 : 0);
+	return sysfs_emit(buf, "%d\n", READ_ONCE(zram->kcompressd_enabled) ? 1 : 0);
 }
 
 static ssize_t kcompressd_enabled_store(struct device *dev,
@@ -2065,13 +2183,16 @@ static DEVICE_ATTR_RW(kcompressd_enabled);
 static void zram_submit_bio(struct bio *bio)
 {
 	struct zram *zram = bio->bi_bdev->bd_disk->private_data;
+	u32 start_idx, end_idx;
 
 	switch (bio_op(bio)) {
 	case REQ_OP_READ:
-		zram_kcompressd_flush(zram);
+		zram_bio_page_range(bio, &start_idx, &end_idx);
+		zram_kcompressd_flush_range(zram, start_idx, end_idx);
 		zram_bio_read(zram, bio);
 		break;
 	case REQ_OP_WRITE:
+		zram_bio_page_range(bio, &start_idx, &end_idx);
 		if (READ_ONCE(zram->kcompressd_enabled) &&
 		    zram->kcompressd &&
 		    (bio->bi_opf & REQ_SWAP) &&
@@ -2080,8 +2201,17 @@ static void zram_submit_bio(struct bio *bio)
 			bool queued = false;
 
 			spin_lock_irqsave(&zram->kc_lock, flags);
-			if (atomic_read(&zram->kc_pending) < ZRAM_KCOMPRESSD_MAX_PENDING) {
-				bio_list_add(&zram->kc_list, bio);
+			if (zram->kc_count < ZRAM_KCOMPRESSD_MAX_PENDING) {
+				struct zram_kc_entry *e = &zram->kc_ring[zram->kc_tail];
+
+				e->bio = bio;
+				e->start_idx = start_idx;
+				e->end_idx = end_idx;
+				e->skip_mask = 0;
+				e->skip_all = false;
+				zram->kc_tail = (zram->kc_tail + 1) &
+						(ZRAM_KCOMPRESSD_MAX_PENDING - 1);
+				zram->kc_count++;
 				atomic_inc(&zram->kc_pending);
 				queued = true;
 			}
@@ -2091,7 +2221,7 @@ static void zram_submit_bio(struct bio *bio)
 				break;
 			}
 		}
-		zram_kcompressd_flush(zram);
+		zram_kcompressd_flush_range(zram, start_idx, end_idx);
 		zram_bio_write(zram, bio);
 		break;
 	case REQ_OP_DISCARD:
@@ -2112,6 +2242,7 @@ static void zram_slot_free_notify(struct block_device *bdev,
 
 	zram = bdev->bd_disk->private_data;
 
+	zram_kcompressd_invalidate_slot(zram, index);
 	atomic64_inc(&zram->stats.notify_free);
 	if (!zram_slot_trylock(zram, index)) {
 		atomic64_inc(&zram->stats.miss_free);
@@ -2351,7 +2482,10 @@ static int zram_add(void)
 
 	init_rwsem(&zram->init_lock);
 	spin_lock_init(&zram->kc_lock);
-	bio_list_init(&zram->kc_list);
+	zram->kc_head = 0;
+	zram->kc_tail = 0;
+	zram->kc_count = 0;
+	zram->kc_active = false;
 	init_waitqueue_head(&zram->kc_wq);
 	init_waitqueue_head(&zram->kc_flush_wq);
 	atomic_set(&zram->kc_pending, 0);
