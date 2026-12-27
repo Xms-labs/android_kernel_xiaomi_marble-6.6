@@ -1079,6 +1079,10 @@ enum lru_status binder_alloc_free_page(struct list_head *item,
 	unsigned long page_addr;
 	size_t index;
 
+	/* Skip already-freed entries without taking mm/mmap/alloc locks. */
+	if (!READ_ONCE(page->page_ptr))
+		return LRU_SKIP;
+
 	if (!mmget_not_zero(mm))
 		goto err_mmget;
 	if (!mmap_read_trylock(mm))
