@@ -2054,7 +2054,7 @@ static ssize_t kcompressd_enabled_store(struct device *dev,
 	if (ret)
 		return ret;
 
-	zram->kcompressd_enabled = val;
+	WRITE_ONCE(zram->kcompressd_enabled, val);
 	if (!val)
 		zram_kcompressd_flush(zram);
 	return len;
@@ -2075,17 +2075,23 @@ static void zram_submit_bio(struct bio *bio)
 		if (READ_ONCE(zram->kcompressd_enabled) &&
 		    zram->kcompressd &&
 		    (bio->bi_opf & REQ_SWAP) &&
-		    !(bio->bi_opf & REQ_SYNC) &&
-		    atomic_read(&zram->kc_pending) < ZRAM_KCOMPRESSD_MAX_PENDING) {
+		    !(bio->bi_opf & REQ_SYNC)) {
 			unsigned long flags;
+			bool queued = false;
 
-			atomic_inc(&zram->kc_pending);
 			spin_lock_irqsave(&zram->kc_lock, flags);
-			bio_list_add(&zram->kc_list, bio);
+			if (atomic_read(&zram->kc_pending) < ZRAM_KCOMPRESSD_MAX_PENDING) {
+				bio_list_add(&zram->kc_list, bio);
+				atomic_inc(&zram->kc_pending);
+				queued = true;
+			}
 			spin_unlock_irqrestore(&zram->kc_lock, flags);
-			wake_up(&zram->kc_wq);
-			break;
+			if (queued) {
+				wake_up(&zram->kc_wq);
+				break;
+			}
 		}
+		zram_kcompressd_flush(zram);
 		zram_bio_write(zram, bio);
 		break;
 	case REQ_OP_DISCARD:
@@ -2244,6 +2250,7 @@ static ssize_t reset_store(struct device *dev,
 
 	/* Make sure all the pending I/O are finished */
 	sync_blockdev(disk->part0);
+	zram_kcompressd_flush(zram);
 	zram_reset_device(zram);
 
 	mutex_lock(&disk->open_mutex);
