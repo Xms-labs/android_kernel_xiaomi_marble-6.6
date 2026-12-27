@@ -8468,14 +8468,18 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	/*
 	 * RUN_TO_PARITY prevents pick_eevdf() from preempting a freshly
 	 * selected task until it loses eligibility, which can stall
-	 * higher-priority interactive wakeups (UI, binder, audio). Allow
-	 * a strictly higher-weight eligible task with an earlier deadline
-	 * to preempt immediately without disturbing equal-priority batch
-	 * throughput workloads.
+	 * UI/compositor wakeups. Require at least a 2x weight advantage
+	 * (e.g., SystemUI NI=-10, composer NI=-9, SurfaceFlinger NI=-8
+	 * over nice=0 workers) and either a synchronous wakeup or >=500us
+	 * runtime floor so minor negative-nice housekeeping (e.g.,
+	 * system_server NI=-2 at ~1.55x weight) cannot thrash multi-core
+	 * compute bursts.
 	 */
 	if (cfs_rq->nr_running > 1 && sched_feat(RUN_TO_PARITY) &&
 	    se && se->vlag == se->deadline &&
-	    pse->load.weight > se->load.weight &&
+	    (pse->load.weight >> 1) >= se->load.weight &&
+	    ((wake_flags & WF_SYNC) ||
+	     (se->sum_exec_runtime - se->prev_sum_exec_runtime) >= 500000ULL) &&
 	    entity_before(pse, se) &&
 	    entity_eligible(cfs_rq, pse))
 		goto preempt;
