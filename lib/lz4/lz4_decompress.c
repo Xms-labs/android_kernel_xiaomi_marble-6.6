@@ -50,6 +50,42 @@
 #define assert(condition) ((void)0)
 #endif
 
+#if LZ4_FAST_DEC_LOOP
+typedef size_t Rvl_t;
+static const Rvl_t rvl_error = (Rvl_t)(-1);
+
+static FORCE_INLINE Rvl_t read_variable_length(const BYTE **ip,
+	const BYTE *ilimit, int initial_check)
+{
+	Rvl_t s, length = 0;
+
+	if (initial_check && unlikely((*ip) >= ilimit))
+		return rvl_error;
+
+	s = **ip;
+	(*ip)++;
+	length += s;
+	if (unlikely((*ip) > ilimit))
+		return rvl_error;
+	if ((sizeof(length) < 8) && unlikely(length > ((Rvl_t)(-1) / 2)))
+		return rvl_error;
+	if (likely(s != 255))
+		return length;
+
+	do {
+		s = **ip;
+		(*ip)++;
+		length += s;
+		if (unlikely((*ip) > ilimit))
+			return rvl_error;
+		if ((sizeof(length) < 8) && unlikely(length > ((Rvl_t)(-1) / 2)))
+			return rvl_error;
+	} while (s == 255);
+
+	return length;
+}
+#endif
+
 /*
  * LZ4_decompress_generic() :
  * This generic decompression function covers all use cases.
@@ -117,14 +153,136 @@ static FORCE_INLINE int LZ4_decompress_generic(
 	if ((endOnInput) && unlikely(srcSize == 0))
 		return -1;
 
-	/* Main Loop : decode sequences */
-	while (1) {
+	{
+		unsigned int token;
 		size_t length;
 		const BYTE *match;
 		size_t offset;
 
+#if LZ4_FAST_DEC_LOOP
+	if (!endOnInput || (oend - op) < FASTLOOP_SAFE_DISTANCE)
+		goto safe_decode;
+
+	/* Fast loop : decode sequences as long as output < oend - FASTLOOP_SAFE_DISTANCE */
+	while (1) {
+		assert(oend - op >= FASTLOOP_SAFE_DISTANCE);
+		assert(ip < iend);
+		token = *ip++;
+		length = token >> ML_BITS; /* literal length */
+
+		/* decode literal length */
+		if (length == RUN_MASK) {
+			size_t const addl = read_variable_length(&ip, iend - RUN_MASK, 1);
+
+			if (addl == rvl_error)
+				goto _output_error;
+			length += addl;
+			if (unlikely((uptrval)(op) + length < (uptrval)(op)))
+				goto _output_error;
+			if (unlikely((uptrval)(ip) + length < (uptrval)(ip)))
+				goto _output_error;
+
+			/* copy literals */
+			LZ4_STATIC_ASSERT(MFLIMIT >= WILDCOPYLENGTH);
+			if ((op + length > oend - 32) || (ip + length > iend - 32))
+				goto safe_literal_copy;
+			LZ4_wildCopy32(op, ip, op + length);
+			ip += length;
+			op += length;
+		} else if (ip <= iend - (16 + 1)) {
+			LZ4_memcpy(op, ip, 16);
+			ip += length;
+			op += length;
+		} else {
+			goto safe_literal_copy;
+		}
+
+		/* get offset */
+		offset = LZ4_readLE16(ip);
+		ip += 2;
+		if (unlikely(offset == 0))
+			goto _output_error;
+		match = op - offset;
+		assert(match <= op);
+
+		/* get matchlength */
+		length = token & ML_MASK;
+		if (length == ML_MASK) {
+			size_t const addl = read_variable_length(&ip, iend - LASTLITERALS + 1, 0);
+
+			if (addl == rvl_error)
+				goto _output_error;
+			length += addl;
+			length += MINMATCH;
+			if (unlikely((uptrval)(op) + length < (uptrval)op))
+				goto _output_error;
+			if (op + length >= oend - FASTLOOP_SAFE_DISTANCE)
+				goto safe_match_copy;
+		} else {
+			length += MINMATCH;
+			if (op + length >= oend - FASTLOOP_SAFE_DISTANCE)
+				goto safe_match_copy;
+			/* Fastpath check: skip LZ4_wildCopy32 when true */
+			if ((dict == withPrefix64k) || (match >= lowPrefix)) {
+				if (offset >= 8) {
+					LZ4_memcpy(op, match, 8);
+					LZ4_memcpy(op + 8, match + 8, 8);
+					LZ4_memcpy(op + 16, match + 16, 2);
+					op += length;
+					continue;
+				}
+			}
+		}
+
+		if (checkOffset && unlikely(match + dictSize < lowPrefix))
+			goto _output_error;
+
+		/* match starting within external dictionary */
+		if ((dict == usingExtDict) && (match < lowPrefix)) {
+			if (unlikely(op + length > oend - LASTLITERALS)) {
+				if (partialDecoding)
+					length = min(length, (size_t)(oend - op));
+				else
+					goto _output_error;
+			}
+			if (length <= (size_t)(lowPrefix - match)) {
+				LZ4_memmove(op, dictEnd - (lowPrefix - match), length);
+				op += length;
+			} else {
+				size_t const copySize = (size_t)(lowPrefix - match);
+				size_t const restSize = length - copySize;
+
+				LZ4_memcpy(op, dictEnd - copySize, copySize);
+				op += copySize;
+				if (restSize > (size_t)(op - lowPrefix)) {
+					BYTE *const endOfMatch = op + restSize;
+					const BYTE *copyFrom = lowPrefix;
+
+					while (op < endOfMatch)
+						*op++ = *copyFrom++;
+				} else {
+					LZ4_memcpy(op, lowPrefix, restSize);
+					op += restSize;
+				}
+			}
+			continue;
+		}
+
+		/* copy match within block */
+		cpy = op + length;
+		if (unlikely(offset < 16))
+			LZ4_memcpy_using_offset(op, match, cpy, offset);
+		else
+			LZ4_wildCopy32(op, match, cpy);
+		op = cpy;
+	}
+safe_decode:
+#endif
+
+	/* Main Loop : decode sequences */
+	while (1) {
 		/* get literal length */
-		unsigned int const token = *ip++;
+		token = *ip++;
 		length = token>>ML_BITS;
 
 		/* ip < iend before the increment */
@@ -217,6 +375,9 @@ static FORCE_INLINE int LZ4_decompress_generic(
 			}
 		}
 
+#if LZ4_FAST_DEC_LOOP
+safe_literal_copy:
+#endif
 		/* copy literals */
 		cpy = op + length;
 		LZ4_STATIC_ASSERT(MFLIMIT >= WILDCOPYLENGTH);
@@ -288,6 +449,8 @@ static FORCE_INLINE int LZ4_decompress_generic(
 		/* get offset */
 		offset = LZ4_readLE16(ip);
 		ip += 2;
+		if (unlikely(offset == 0))
+			goto _output_error;
 		match = op - offset;
 
 		/* get matchlength */
@@ -333,6 +496,11 @@ _copy_match:
 
 		length += MINMATCH;
 
+#if LZ4_FAST_DEC_LOOP
+safe_match_copy:
+		if ((checkOffset) && (unlikely(match + dictSize < lowPrefix)))
+			goto _output_error;
+#endif
 		/* match starting within external dictionary */
 		if ((dict == usingExtDict) && (match < lowPrefix)) {
 			if (unlikely(op + length > oend - LASTLITERALS)) {
@@ -441,6 +609,7 @@ _copy_match:
 				LZ4_wildCopy(op + 8, match + 8, cpy);
 		}
 		op = cpy; /* wildcopy correction */
+	}
 	}
 
 	/* end of decoding */
