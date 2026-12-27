@@ -204,6 +204,8 @@ static FORCE_INLINE int LZ4_decompress_generic(
 			goto _output_error;
 		match = op - offset;
 		assert(match <= op);
+		if (checkOffset && unlikely(match + dictSize < lowPrefix))
+			goto _output_error;
 
 		/* get matchlength */
 		length = token & ML_MASK;
@@ -233,9 +235,6 @@ static FORCE_INLINE int LZ4_decompress_generic(
 				}
 			}
 		}
-
-		if (checkOffset && unlikely(match + dictSize < lowPrefix))
-			goto _output_error;
 
 		/* match starting within external dictionary */
 		if ((dict == usingExtDict) && (match < lowPrefix)) {
