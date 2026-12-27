@@ -8466,20 +8466,22 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 		goto preempt;
 
 	/*
-	 * RUN_TO_PARITY prevents pick_eevdf() from preempting a freshly
-	 * selected task until it loses eligibility, which can stall
-	 * UI/compositor wakeups. Require at least a 2x weight advantage
-	 * (e.g., SystemUI NI=-10, composer NI=-9, SurfaceFlinger NI=-8
-	 * over nice=0 workers) and either a synchronous wakeup or >=500us
-	 * runtime floor so minor negative-nice housekeeping (e.g.,
-	 * system_server NI=-2 at ~1.55x weight) cannot thrash multi-core
-	 * compute bursts.
+	 * Hybrid RUN_TO_PARITY preemption guard for interactive mobile UX:
+	 * 1) High-priority UI/compositor threads (>=2x weight, e.g. SystemUI
+	 *    NI=-10, composer NI=-9, SurfaceFlinger NI=-8) always preempt
+	 *    after a 500us runtime floor (or immediately on WF_SYNC).
+	 * 2) Synchronous wakeups (WF_SYNC, e.g. binder replies between
+	 *    SystemUI and system_server NI=-2 during QS shade pull-down)
+	 *    also preempt at >1x weight.
+	 * Async housekeeping from minor negative-nice daemons (e.g.
+	 * system_server NI=-2 at ~1.55x weight) stays blocked so multi-core
+	 * compute bursts (Geekbench/8T) remain unthrashed.
 	 */
 	if (cfs_rq->nr_running > 1 && sched_feat(RUN_TO_PARITY) &&
 	    se && se->vlag == se->deadline &&
-	    (pse->load.weight >> 1) >= se->load.weight &&
-	    ((wake_flags & WF_SYNC) ||
-	     (se->sum_exec_runtime - se->prev_sum_exec_runtime) >= 500000ULL) &&
+	    (((wake_flags & WF_SYNC) && pse->load.weight > se->load.weight) ||
+	     ((pse->load.weight >> 1) >= se->load.weight &&
+	      (se->sum_exec_runtime - se->prev_sum_exec_runtime) >= 500000ULL)) &&
 	    entity_before(pse, se) &&
 	    entity_eligible(cfs_rq, pse))
 		goto preempt;
