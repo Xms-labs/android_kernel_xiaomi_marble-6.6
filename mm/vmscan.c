@@ -153,6 +153,15 @@ struct scan_control {
 	/* The file folios on the current node are dangerously low */
 	unsigned int file_is_tiny:1;
 
+	/* The anonymous pages on the current node are below vm.anon_min_ratio */
+	unsigned int anon_below_min:1;
+
+	/* The clean file pages on the current node are below vm.clean_low_ratio */
+	unsigned int clean_below_low:1;
+
+	/* The clean file pages on the current node are below vm.clean_min_ratio */
+	unsigned int clean_below_min:1;
+
 	/* Always discard instead of demoting to lower tier memory */
 	unsigned int no_demotion:1;
 
@@ -202,6 +211,15 @@ struct scan_control {
 #else
 #define prefetchw_prev_lru_folio(_folio, _base, _field) do { } while (0)
 #endif
+
+bool sysctl_workingset_protection __read_mostly;
+u8 sysctl_anon_min_ratio  __read_mostly = CONFIG_ANON_MIN_RATIO;
+u8 sysctl_clean_low_ratio __read_mostly = CONFIG_CLEAN_LOW_RATIO;
+u8 sysctl_clean_min_ratio __read_mostly = CONFIG_CLEAN_MIN_RATIO;
+static unsigned long sysctl_anon_min_pages  __read_mostly;
+static unsigned long sysctl_clean_low_pages __read_mostly;
+static unsigned long sysctl_clean_min_pages __read_mostly;
+static unsigned long workingset_protection_prev_totalram __read_mostly;
 
 /*
  * From 0 .. MAX_SWAPPINESS.  Higher means more swappy.
@@ -1853,6 +1871,9 @@ retry:
 		    folio_mapped(folio) && folio_test_referenced(folio))
 			goto keep_locked;
 
+		if (folio_is_file_lru(folio) ? sc->clean_below_min : sc->anon_below_min)
+			goto keep_locked;
+
 		/*
 		 * The number of dirty pages determines if a node is marked
 		 * reclaim_congested. kswapd will stall and start writing
@@ -3327,6 +3348,15 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 		goto out;
 	}
 
+	/*
+	 * Force-scan anon if clean file pages are under vm.clean_low_ratio
+	 * or vm.clean_min_ratio.
+	 */
+	if (sc->clean_below_low || sc->clean_below_min) {
+		scan_balance = SCAN_ANON;
+		goto out;
+	}
+
 	trace_android_rvh_set_balance_anon_file_reclaim(&balance_anon_file_reclaim);
 
 	/*
@@ -3416,6 +3446,15 @@ out:
 			BUG();
 		}
 
+		/* Hard protection of the working set. */
+		if (file) {
+			if (sc->clean_below_min)
+				scan = 0;
+		} else {
+			if (sc->anon_below_min)
+				scan = 0;
+		}
+
 		nr[lru] = scan;
 	}
 }
@@ -3433,6 +3472,93 @@ static bool can_age_anon_pages(struct pglist_data *pgdat,
 
 	/* Also valuable if anon pages can be demoted: */
 	return can_demote(pgdat->node_id, sc);
+}
+
+int vm_workingset_protection_update_handler(struct ctl_table *table, int write,
+		void *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
+
+	if (ret || !write)
+		return ret;
+
+	WRITE_ONCE(workingset_protection_prev_totalram, 0);
+
+	return 0;
+}
+
+static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control *sc)
+{
+	u8 anon_min_ratio, clean_low_ratio, clean_min_ratio;
+	unsigned long node_mem_total;
+	struct sysinfo i;
+
+	if (!READ_ONCE(sysctl_workingset_protection)) {
+		sc->anon_below_min = 0;
+		sc->clean_below_low = 0;
+		sc->clean_below_min = 0;
+		return;
+	}
+
+	anon_min_ratio = READ_ONCE(sysctl_anon_min_ratio);
+	clean_low_ratio = READ_ONCE(sysctl_clean_low_ratio);
+	clean_min_ratio = READ_ONCE(sysctl_clean_min_ratio);
+
+	if (likely(anon_min_ratio || clean_low_ratio || clean_min_ratio)) {
+#ifdef CONFIG_NUMA
+		si_meminfo_node(&i, pgdat->node_id);
+#else
+		si_meminfo(&i);
+#endif
+		node_mem_total = i.totalram;
+
+		if (unlikely(READ_ONCE(workingset_protection_prev_totalram) != node_mem_total)) {
+			WRITE_ONCE(sysctl_anon_min_pages,
+				   node_mem_total * anon_min_ratio / 100);
+			WRITE_ONCE(sysctl_clean_low_pages,
+				   node_mem_total * clean_low_ratio / 100);
+			WRITE_ONCE(sysctl_clean_min_pages,
+				   node_mem_total * clean_min_ratio / 100);
+			WRITE_ONCE(workingset_protection_prev_totalram, node_mem_total);
+		}
+	}
+
+	if (anon_min_ratio) {
+		unsigned long reclaimable_anon;
+
+		reclaimable_anon =
+			node_page_state(pgdat, NR_ACTIVE_ANON) +
+			node_page_state(pgdat, NR_INACTIVE_ANON) +
+			node_page_state(pgdat, NR_ISOLATED_ANON);
+
+		sc->anon_below_min =
+			reclaimable_anon < READ_ONCE(sysctl_anon_min_pages);
+	} else {
+		sc->anon_below_min = 0;
+	}
+
+	if (clean_low_ratio || clean_min_ratio) {
+		unsigned long reclaimable_file, dirty, clean;
+
+		reclaimable_file =
+			node_page_state(pgdat, NR_ACTIVE_FILE) +
+			node_page_state(pgdat, NR_INACTIVE_FILE) +
+			node_page_state(pgdat, NR_ISOLATED_FILE);
+		dirty = node_page_state(pgdat, NR_FILE_DIRTY);
+		/*
+		 * node_page_state() counters are not read atomically together.
+		 */
+		if (likely(reclaimable_file > dirty))
+			clean = reclaimable_file - dirty;
+		else
+			clean = 0;
+
+		sc->clean_below_low = clean < READ_ONCE(sysctl_clean_low_pages);
+		sc->clean_below_min = clean < READ_ONCE(sysctl_clean_min_pages);
+	} else {
+		sc->clean_below_low = 0;
+		sc->clean_below_min = 0;
+	}
 }
 
 #ifdef CONFIG_LRU_GEN
@@ -5406,20 +5532,31 @@ static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 {
 	int i;
 	int type;
-	int scanned;
+	int scanned = 0;
 	int tier = -1;
 	int type_to_scan = ANON_AND_FILE;
 	DEFINE_MIN_SEQ(lruvec);
 
 	*nr_isolated = 0;
 
+	if (sc->clean_below_min && sc->anon_below_min)
+		return 0;
+
 	/*
 	 * Try to make the obvious choice first. When anon and file are both
 	 * available from the same generation, interpret swappiness 1 as file
 	 * first and 200 as anon first.
 	 */
-	if (!swappiness)
+	if (sc->anon_below_min) {
 		type = LRU_GEN_FILE;
+		type_to_scan = 1;
+	} else if (sc->clean_below_min) {
+		type = LRU_GEN_ANON;
+		type_to_scan = 1;
+	} else if (!swappiness)
+		type = LRU_GEN_FILE;
+	else if (sc->clean_below_low)
+		type = LRU_GEN_ANON;
 	else if (min_seq[LRU_GEN_ANON] < min_seq[LRU_GEN_FILE])
 		type = LRU_GEN_ANON;
 	else if (swappiness == 1)
@@ -5438,7 +5575,8 @@ static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 		type_to_scan = 1;
 
 	trace_android_vh_isolate_folio_type(swappiness, &type, &tier, &type_to_scan);
-	for (i = !swappiness; i < type_to_scan; i++) {
+	i = (sc->clean_below_min || sc->anon_below_min) ? 0 : !swappiness;
+	for (; i < type_to_scan; i++) {
 		if (tier < 0)
 			tier = get_tier_idx(lruvec, type);
 
@@ -5790,6 +5928,8 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 	unsigned long reclaimed = sc->nr_reclaimed;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+
+	prepare_workingset_protection(pgdat, sc);
 
 	/*
 	 * For kswapd, mem_cgroup_calculate_protection() has already
@@ -7023,6 +7163,8 @@ again:
 	nr_scanned = sc->nr_scanned;
 
 	prepare_scan_count(pgdat, sc);
+
+	prepare_workingset_protection(pgdat, sc);
 
 	shrink_node_memcgs(pgdat, sc);
 
