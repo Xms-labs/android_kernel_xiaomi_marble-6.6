@@ -175,8 +175,8 @@ workingset_protection
 =====================
 
 Master switch for le9uo working-set protection (anon_min_ratio,
-clean_low_ratio, and clean_min_ratio). Disabled (0) by default so
-runtime behavior is unchanged until explicitly enabled.
+clean_low_ratio, and clean_min_ratio). Enabled (1) by default with Android 8 GB ratios (5/10/5);
+can be disabled at runtime by writing 0.
 
 
 compact_memory
