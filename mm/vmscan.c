@@ -6811,7 +6811,7 @@ static int __init init_lru_gen(void)
 	/* Custom tuning for marble: enable full MGLRU from boot and keep
 	 * recently-used anon folios for at least 50s to retain apps on mobile. */
 	lru_gen_change_state(true);
-	WRITE_ONCE(lru_gen_min_ttl, msecs_to_jiffies(50000));
+	WRITE_ONCE(lru_gen_min_ttl, msecs_to_jiffies(5000));
 
 	if (sysfs_create_group(mm_kobj, &lru_gen_attr_group))
 		pr_err("lru_gen: failed to create sysfs group\n");
